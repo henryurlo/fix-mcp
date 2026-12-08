@@ -33,10 +33,16 @@ dependencies = [
 dev = [
     "pytest>=8.0.0",
 ]
+# The Claude triage agent. Not needed for tests or the rule-based baseline.
+agent = [
+    "anthropic>=2.18",
+]
 
 [project.scripts]
 fix-mcp = "fix_mcp.server:main_sync"
 fix-mcp-api = "fix_mcp.api:main"
+fix-triage = "fix_mcp.triage.cli:main"
+fix-triage-eval = "fix_mcp.triage.eval:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/fix_mcp"]

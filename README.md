@@ -1,7 +1,7 @@
 # FIX-MCP
 
 [![CI](https://github.com/henryurlo/fix-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/henryurlo/fix-mcp/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-129%20passing-brightgreen)](tests/)
+[![Tests](https://img.shields.io/badge/tests-185%20passing-brightgreen)](tests/)
 [![Version](https://img.shields.io/badge/version-0.1.0-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-trading--ops-purple)](https://modelcontextprotocol.io/)
@@ -20,11 +20,12 @@ This is a working demo, not production software. What is and is not true today:
 | Area | Status |
 |---|---|
 | Install | `pip install -e ".[dev]"` works. `mcp` is pinned to `<2` because mcp 2.x removed the `Server.list_resources` decorator this server uses. |
-| Tests | 129 Python tests pass; CI runs them plus the Next.js build on every PR. |
+| Tests | 185 Python tests pass; CI runs them plus the Next.js build on every PR. |
 | FIX sessions | Simulated in memory. `fix/connector.py` is an async TCP initiator that has **not** been run against a real venue. |
-| Approvals | Human approval is a workflow convention in the console; the server does not yet enforce it. |
+| Approvals | Console: a workflow convention, not yet enforced. Triage agent (`fix_mcp.triage`): enforced. Actions only run with an HMAC-signed, single-use grant that only a human approval can mint. |
 | PostgreSQL | Started by Docker Compose but not used by the Python code. Redis is optional (trace storage). |
-| Copilot | The console calls a model through OpenRouter; there is no server-side tool-calling agent yet. |
+| Copilot | The console calls a model through OpenRouter. |
+| Support triage agent | New: `fix_mcp.triage` reads a client chat, looks the order up, diagnoses from FIX evidence, drafts reply + ticket, proposes approval-gated fixes. Claude tool-calling agent plus an offline rule baseline; eval over 10 scenarios. The rule baseline scores 10/10; the Claude agent's score has not been measured yet (needs an API key). See [`docs/triage-agent.md`](docs/triage-agent.md). |
 
 See [`docs/backlog.md`](docs/backlog.md) for what is being fixed next.
 
@@ -114,6 +115,20 @@ Login with `henry` / `henry`, `admin` / `admin`, or click **Demo Mode**.
 
 No Node or Python is required on your host for the Docker demo.
 
+## Support Triage Agent (quick start)
+
+```bash
+pip install -e ".[dev]"
+python -m fix_mcp.triage.cli --list                  # the 10 support cases
+python -m fix_mcp.triage.cli bad-symbology           # rule baseline, no API key
+python -m fix_mcp.triage.eval --agent rules          # score the baseline
+
+pip install -e ".[agent]"                            # Claude agent
+ant auth login   # or export ANTHROPIC_API_KEY
+python -m fix_mcp.triage.cli inbound-gap --agent claude
+python -m fix_mcp.triage.eval --agent claude --out triage-eval.json
+```
+
 ## Python Development
 
 ```bash
@@ -176,6 +191,7 @@ The professional work is the integration layer: wire the same MCP interface and 
 
 ## Documentation
 
+- [Support triage agent: design, tools, eval, model choice](docs/triage-agent.md)
 - [System prompt, model, and guardrails](docs/system-prompt.md)
 - [Scenario catalog](docs/scenarios.md)
 - [Architecture](docs/architecture.md)

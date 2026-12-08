@@ -22,6 +22,10 @@ Every new tool, monitor, scenario, and score should name which of these it cover
 | 5 | **Rejected order** | Venue or OMS rejects (35=8 OrdStatus=8, or 35=3 / 35=j) | Reject reason (Text 58, OrdRejReason 103, SessionRejectReason 373), reject rate by venue/symbol/client | Bad symbol or reference data? Limit/risk check? Venue halt or SSR? |
 | 6 | **Latency spike** | Acks and fills arrive slowly; algos fall behind schedule | Order-to-ack latency percentiles, heartbeat round trip, queue depth | Is it one venue or all? Our side (CPU, GC, queue) or theirs? |
 | 7 | **Market-data problem** | Stale, crossed, or missing quotes; feed gap | Last-update age per symbol/feed, crossed/locked books, feed sequence gaps | Is the feed down or one symbol? Should algos pause? |
+| 8 | **Routing / failover** | Order executed on a different venue than expected | Route state per venue (primary / routed-away), ExDestination (100) | Was it a route-away by policy (working as designed) or a misroute? |
+
+Drop-copy sessions count as type 2 (a FIX session down), but they deserve their own
+check: trading keeps working while the client's risk system goes blind.
 
 ### Design rule that follows from this
 
@@ -30,6 +34,19 @@ order id, a symbol/feed), not just "session down". A tool result or score should
 able to say "incident type 3 on session BATS" or "incident type 4 on order ORD-1234".
 Fixes in this backlog are checked against that rule so the code does not end up
 handling only session drops.
+
+## Primary objective (from 2026-12-08)
+
+A **support triage agent** that does the level-2 support job: read a client chat,
+find the order id, look it up in the order viewer, diagnose from the FIX messages,
+draft the client reply and the ticket, and propose (never execute) the fix.
+First version: `src/fix_mcp/triage/`, explained in [`triage-agent.md`](triage-agent.md).
+Next steps for it:
+
+- Measure the Claude agent on the eval (Opus 5.5 vs Sonnet 5.5 vs Haiku 5.5) and record the numbers.
+- Add held-out scenarios the rule baseline was not written against.
+- Wire `propose_action` approvals into the console and `create_ticket` into Jira (item 8).
+- Stretch: voice simulation of calling a venue desk about a stuck order.
 
 ## Ordered backlog
 
