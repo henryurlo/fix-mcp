@@ -43,6 +43,7 @@ fix-mcp = "fix_mcp.server:main_sync"
 fix-mcp-api = "fix_mcp.api:main"
 fix-triage = "fix_mcp.triage.cli:main"
 fix-triage-eval = "fix_mcp.triage.eval:main"
+fix-mcp-approve = "fix_mcp.approvals:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/fix_mcp"]
