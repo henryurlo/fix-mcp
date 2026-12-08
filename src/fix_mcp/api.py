@@ -628,8 +628,9 @@ async def api_tool_post(request: Request):
     try:
         result = await server.call_tool(tool, arguments)
         result_text = result[0].text
-        # _publish_event is called via _on_tool_call listener in server.call_tool
-        return JSONResponse({"output": result_text, "ok": True})
+        # _publish_event is called via _on_tool_call listener in server.call_tool.
+        # HTTP 200 means the request was handled; "ok" says whether the tool succeeded.
+        return JSONResponse({"output": result_text, "ok": not server.is_error_result(result)})
     except Exception as exc:
         # Fallback publish for catastrophic errors that bypass the listener
         _publish_event(tool, arguments, str(exc), False, "dashboard")

@@ -130,6 +130,7 @@ _USE_TCP = os.environ.get("FIX_MCP_USE_TCP", "").lower() in ("1", "true", "yes")
 # State snapshots, scoring, and time control singletons
 _state_snapshots: list = []
 _scoring_engine = ScoringEngine()
+_scoring_engine.start(SCENARIO, session_manager)
 _time_controller = TimeController()
 _trace_buffer = TraceBuffer()
 
@@ -168,7 +169,7 @@ def reset_runtime(scenario_name: str | None = None) -> str:
 
         # Reset training infrastructure on scenario load
         clear_snapshots()
-        _scoring_engine.start(SCENARIO)
+        _scoring_engine.start(SCENARIO, session_manager)
         _time_controller.reset()
         _time_controller.start()
 
@@ -282,6 +283,22 @@ def _release_venue_stuck_orders(venue: str) -> list[Order]:
 
 def _tc(text: str) -> list[TextContent]:
     return [TextContent(type="text", text=text)]
+
+
+# A tool result is a failure when its text starts with one of these.
+# Every tool reports failure this way so the API, the trace and MCP clients
+# can all tell success from failure with one rule.
+_ERROR_PREFIXES = ("ERROR", "ORDER REJECTED", "ALGO ORDER REJECTED")
+
+
+def is_error_result(result: list[TextContent]) -> bool:
+    if not result:
+        return True
+    return result[0].text.lstrip().startswith(_ERROR_PREFIXES)
+
+
+class ToolError(Exception):
+    """Raised to the MCP SDK so clients receive the result with isError=true."""
 
 
 # ---------------------------------------------------------------------------
@@ -819,8 +836,10 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="inject_event",
-            description=("Inject a simulated market event into the current scenario for training. "
-                         "Supported: venue_outage, luld, reject_spike, client_message, seq_gap, sla_breach."),
+            description=("Inject a simulated event into the current scenario for training. "
+                         "venue_outage and seq_gap (target = venue) and luld (target = symbol) change live state; "
+                         "reject_spike, client_message and sla_breach only add a timeline annotation. "
+                         "Unknown types are rejected."),
             inputSchema={
                 "type": "object", "required": ["event_type"],
                 "properties": {
@@ -867,15 +886,21 @@ async def list_tools() -> list[Tool]:
 # Tools — call router
 # ---------------------------------------------------------------------------
 
-@app.call_tool()
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
+    """Run a tool. Used by the REST API and tests; MCP goes through _mcp_call_tool."""
     start_time = time.time()
     result = await _dispatch_tool(name, arguments)
     latency_ms = (time.time() - start_time) * 1000
+    ok = not is_error_result(result)
+
+    # Credit recovery only when live state shows the incident is fixed.
+    try:
+        _scoring_engine.refresh_resolutions(session_manager)
+    except Exception:  # noqa: BLE001 — scoring must never break a tool call
+        pass
 
     if _tool_listeners:
         txt = result[0].text if result else ""
-        ok = not txt.startswith("ERROR")
         src = _call_source.get()
         for cb in _tool_listeners:
             try:
@@ -891,13 +916,22 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         tool=name,
         arguments=arguments,
         output=(result[0].text if result else "")[:2000],
-        ok=not (result[0].text.startswith("ERROR") if result else True),
+        ok=ok,
         source=_call_source.get(),
         latency_ms=round(latency_ms, 1),
         scenario=SCENARIO,
         step_index=None,
     ))
 
+    return result
+
+
+@app.call_tool()
+async def _mcp_call_tool(name: str, arguments: dict) -> list[TextContent]:
+    """MCP entry point: same as call_tool, but failures are flagged isError=true."""
+    result = await call_tool(name, arguments)
+    if is_error_result(result):
+        raise ToolError(result[0].text if result else f"Tool {name} returned no output")
     return result
 
 
@@ -1030,7 +1064,7 @@ async def _tool_check_fix_sessions(args: dict) -> list[TextContent]:
             session = session_manager.get_session(venue_filter.upper())
             sessions = [session] if session else []
             if not sessions:
-                return _tc(f"No session found for venue '{venue_filter}'.")
+                return _tc(f"ERROR: No session found for venue '{venue_filter}'.")
         else:
             sessions = session_manager.get_all_sessions()
 
@@ -1334,7 +1368,7 @@ async def _tool_check_ticker(args: dict) -> list[TextContent]:
 
         if sym is None:
             lookup = symbol_arg or cusip_arg or "(no input)"
-            return _tc(f"Symbol not found in reference store for lookup: '{lookup}'")
+            return _tc(f"ERROR: Symbol not found in reference store for lookup: '{lookup}'")
 
         today = datetime.now(timezone.utc).date().isoformat()
         all_actions = ref_store.get_symbol_corporate_actions(sym.symbol)
@@ -2399,7 +2433,7 @@ async def _tool_check_market_data_staleness(args: dict) -> list[TextContent]:
             symbol = symbol.upper()
             _assert_symbol(symbol)
             if symbol not in all_books:
-                return _tc(f"Unknown symbol '{symbol}'. No market data tracked.")
+                return _tc(f"ERROR: Unknown symbol '{symbol}'. No market data tracked.")
             symbols = [symbol]
         else:
             symbols = sorted(all_books.keys())
@@ -2718,7 +2752,7 @@ async def _tool_advance_time(args: dict) -> list[TextContent]:
                         created = created.replace(tzinfo=timezone.utc)
                     deadline = created + timedelta(minutes=order.sla_minutes)
                     if now > deadline:
-                        _scoring_engine.mark_sla_breach()
+                        _scoring_engine.mark_sla_breach(order.order_id)
                 except (ValueError, TypeError):
                     pass
         status = _time_controller.get_status()
@@ -2760,9 +2794,8 @@ async def _tool_resume_simulation(args: dict) -> list[TextContent]:
     try:
         notes = args.get("notes", "")
         reason = _time_controller.pause_reason
-        if _time_controller._pause_history:
-            last = _time_controller._pause_history[-1]
-            _scoring_engine.resolve_event(event_type=last.trigger_type, venue=last.venue)
+        # Resuming does not count as recovery; call_tool credits recovery only
+        # when live state shows the incident is fixed.
         new_time = _time_controller.resume()
         msg = f"SIMULATION resumed: {new_time.isoformat()}"
         if notes:
@@ -2773,33 +2806,52 @@ async def _tool_resume_simulation(args: dict) -> list[TextContent]:
         return _tc(f"ERROR resuming simulation: {exc!r}")
 
 
+# Event types inject_event accepts.
+#   Effect types change live state and are scored once recovery is verified.
+#   Annotation types only add an entry to the incident timeline.
+_INJECT_EFFECT_TYPES = {"venue_outage", "seq_gap", "luld"}
+_INJECT_ANNOTATION_TYPES = {"reject_spike", "client_message", "sla_breach"}
+_INJECT_EVENT_TYPES = _INJECT_EFFECT_TYPES | _INJECT_ANNOTATION_TYPES
+
+
 async def _tool_inject_event(args: dict) -> list[TextContent]:
     try:
         event_type = args["event_type"]
-        target = args.get("target", "")
+        target = (args.get("target") or "").strip()
         delay_sec = args.get("delay_sec", 0)
         details = args.get("details", "")
-        _scoring_engine.track_event(
-            event_type=event_type, venue=target,
-            details={"injected": True, "details": details, "delay_sec": delay_sec},
-        )
-        effects = []
-        if event_type == "venue_outage" and target:
+
+        if event_type not in _INJECT_EVENT_TYPES:
+            return _tc(
+                f"ERROR: Unknown event_type '{event_type}'. "
+                f"Supported: {', '.join(sorted(_INJECT_EVENT_TYPES))}"
+            )
+
+        session = None
+        if event_type in ("venue_outage", "seq_gap"):
+            if not target:
+                return _tc(f"ERROR: {event_type} requires a target venue")
             session = session_manager.get_session(target.upper())
-            if session:
-                session.status = "down"
-                session.error = "Injected outage for training"
-                stuck_count = 0
-                for order in oms.orders.values():
-                    if order.venue.upper() == target.upper() and order.status not in {"filled", "canceled", "rejected"}:
-                        if "venue_down" not in order.flags:
-                            order.flags.append("venue_down")
-                        order.status = "stuck"
-                        order.stuck_reason = "venue_down"
-                        stuck_count += 1
-                effects.append(f"{target} set to DOWN, {stuck_count} orders stuck")
-                FIX_METRICS.venue_status.info({"mic_code": target, "status": "down"})
-        elif event_type == "luld" and target:
+            if session is None:
+                return _tc(f"ERROR: No FIX session found for venue '{target}'")
+        if event_type == "luld" and not target:
+            return _tc("ERROR: luld requires a target symbol")
+
+        effects = []
+        if event_type == "venue_outage":
+            session.status = "down"
+            session.error = "Injected outage for training"
+            stuck_count = 0
+            for order in oms.orders.values():
+                if order.venue.upper() == target.upper() and order.status not in {"filled", "canceled", "rejected"}:
+                    if "venue_down" not in order.flags:
+                        order.flags.append("venue_down")
+                    order.status = "stuck"
+                    order.stuck_reason = "venue_down"
+                    stuck_count += 1
+            effects.append(f"{target} set to DOWN, {stuck_count} orders stuck")
+            FIX_METRICS.venue_status.info({"mic_code": target, "status": "down"})
+        elif event_type == "luld":
             halted = 0
             for order in oms.orders.values():
                 if order.symbol == target.upper() and order.status not in {"filled", "canceled", "rejected"}:
@@ -2807,15 +2859,20 @@ async def _tool_inject_event(args: dict) -> list[TextContent]:
                         order.flags.append("luld_halted")
                     halted += 1
             effects.append(f"LULD halt on {target}, {halted} orders affected")
-        elif event_type == "reject_spike":
-            effects.append("Reject spike mode activated \u2014 next orders will be rejected")
-        elif event_type == "seq_gap" and target:
-            session = session_manager.get_session(target.upper())
-            if session:
-                session.expected_recv_seq = session.last_recv_seq + 5
-                effects.append(f"Seq gap injected on {target}: expected {session.expected_recv_seq}, got {session.last_recv_seq}")
-        effect_str = "; ".join(effects) if effects else f"Event {event_type} recorded for scoring"
-        if event_type in ("venue_outage", "luld", "seq_gap") and target:
+        elif event_type == "seq_gap":
+            session.expected_recv_seq = session.last_recv_seq + 5
+            effects.append(f"Seq gap injected on {target}: expected {session.expected_recv_seq}, got {session.last_recv_seq}")
+
+        _scoring_engine.track_event(
+            event_type=event_type, venue=target,
+            details={"injected": True, "details": details, "delay_sec": delay_sec},
+        )
+
+        if event_type in _INJECT_ANNOTATION_TYPES:
+            effect_str = "Recorded on the incident timeline only; no live state was changed"
+        else:
+            effect_str = "; ".join(effects)
+        if event_type in _INJECT_EFFECT_TYPES:
             _time_controller.pause(
                 reason=f"Injected event: {event_type}", trigger_type=event_type,
                 venue=target, details=effect_str,

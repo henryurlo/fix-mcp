@@ -411,7 +411,8 @@ export const useSystem = create<SystemState>((set, get) => ({
     const auditId = useAudit.getState().addEntry(tool, args);
     try {
       const res = await jsonPost('/api/tool', { tool, arguments: args });
-      useAudit.getState().completeEntry(auditId, (res as { output?: string }).output || 'Done', true);
+      const ok = (res as { ok?: boolean }).ok !== false;
+      useAudit.getState().completeEntry(auditId, (res as { output?: string }).output || 'Done', ok);
       await get().refresh();
       return (res as { output?: string }).output || '';
     } catch (err: unknown) {

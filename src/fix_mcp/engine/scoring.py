@@ -1,12 +1,21 @@
 """Scenario scoring engine with 4 KPIs and post-scenario dashboard.
 
 KPIs:
-  1. Time-to-recovery (ms/min) — how fast did the trader recover from disruptions?
-  2. SLA breaches (count/total) — how many orders breached their SLA deadline?
-  3. Regulatory/compliance violations (0 target) — wash trades, LULD violations, etc.
-  4. Notional preserved vs lost — fill rate vs rejected/cancelled notional
+  1. Time-to-recovery — time from each incident starting to the engine seeing
+     it fixed in live state (session active, sequences aligned).
+  2. SLA compliance — share of institutional orders that are flowing and have
+     not breached their SLA. Orders still blocked earn no credit.
+  3. Regulatory/compliance violations — no detector exists yet, so this KPI
+     is reported as "not measured" and carries no weight.
+  4. Notional preserved vs lost — fill rate vs rejected/cancelled notional.
 
-Scored at scenario end. Returns a structured report for the dashboard.
+Honesty rules:
+  * A KPI with nothing to measure is marked ``measured=False`` and excluded
+    from the weighted total. It does not get a free 1.0.
+  * An incident only counts as recovered when live state proves it, never
+    because the operator resumed the simulation.
+  * Incidents already present when the scenario loads are tracked from the
+    start, so doing nothing cannot score well.
 """
 
 from __future__ import annotations
@@ -24,6 +33,11 @@ from fix_mcp.engine.fix_sessions import FIXSessionManager
 # Event tracking
 # ---------------------------------------------------------------------------
 
+# Incident types whose recovery the engine can verify from live state.
+# Only these count toward Time-to-Recovery; others are timeline annotations.
+VERIFIABLE_EVENT_TYPES = frozenset({"venue_outage", "seq_gap"})
+
+
 @dataclass
 class TrackedEvent:
     timestamp: str
@@ -31,6 +45,8 @@ class TrackedEvent:
     venue: str
     details: dict
     recovery_time: Optional[float] = None  # seconds to recovery, None if unresolved
+    started_at: float = field(default_factory=time.time)
+    scored: bool = True  # False = annotation only, not part of Time-to-Recovery
 
     @property
     def duration_seconds(self) -> Optional[float]:
@@ -50,6 +66,14 @@ class ApprovedAction:
     error_code: Optional[str] = None  # SEQ_GAP, VENUE_REJECT, COMPLIANCE_BLOCK, SLA_EXPIRED
 
 
+# Flags the engine sets on an order that cannot trade until someone fixes it.
+_BLOCKING_FLAGS = frozenset({"venue_down", "symbol_not_loaded"})
+
+
+def _is_blocked(order: Order) -> bool:
+    return order.status == "stuck" or bool(_BLOCKING_FLAGS.intersection(order.flags))
+
+
 # ---------------------------------------------------------------------------
 # Score report
 # ---------------------------------------------------------------------------
@@ -63,6 +87,7 @@ class KPIScore:
     raw_value: Any
     max_value: Any
     details: str
+    measured: bool = True  # False = nothing to measure; excluded from total
 
 
 @dataclass
@@ -89,6 +114,8 @@ class ScenarioScoreReport:
 
     @property
     def grade(self) -> str:
+        if not any(k.measured for k in self.kpis):
+            return "N/A — nothing measurable yet"
         s = self.total_weighted_score
         if s >= 0.90:
             return "A — Outstanding"
@@ -113,6 +140,11 @@ class ScenarioScoreReport:
         ]
 
         for kpi in self.kpis:
+            if not kpi.measured:
+                lines.append(f"  {kpi.name}: NOT MEASURED (excluded from score)")
+                lines.append(f"    {kpi.details}")
+                lines.append("")
+                continue
             lines.append(f"  {kpi.name}: {kpi.score:.2f}/{1.0} (weight: {kpi.weight:.0%})")
             lines.append(f"    {kpi.details}")
             lines.append("")
@@ -121,7 +153,12 @@ class ScenarioScoreReport:
         lines.append("─" * 60)
         if self.events:
             for ev in self.events:
-                dur = f"{ev.duration_seconds:.1f}s" if ev.duration_seconds else "UNRESOLVED"
+                if not ev.scored:
+                    dur = "annotation (not scored)"
+                elif ev.duration_seconds is not None:
+                    dur = f"{ev.duration_seconds:.1f}s"
+                else:
+                    dur = "UNRESOLVED"
                 lines.append(f"  [{ev.event_type}] {ev.venue} — recovery: {dur}")
                 if ev.details:
                     lines.append(f"    {ev.details}")
@@ -157,38 +194,86 @@ class ScoringEngine:
     events: list[TrackedEvent] = field(default_factory=list)
     actions: list[ApprovedAction] = field(default_factory=list)
     start_time: Optional[float] = None
-    sla_breaches: int = 0
+    breached_order_ids: set[str] = field(default_factory=set)
     compliance_violations: int = 0
 
-    def start(self, scenario: str) -> None:
+    @property
+    def sla_breaches(self) -> int:
+        return len(self.breached_order_ids)
+
+    def start(
+        self,
+        scenario: str,
+        session_manager: Optional[FIXSessionManager] = None,
+    ) -> None:
         self.scenario = scenario
         self.events = []
         self.actions = []
         self.start_time = time.time()
-        self.sla_breaches = 0
+        self.breached_order_ids = set()
         self.compliance_violations = 0
+        if session_manager is not None:
+            self.seed_incidents(session_manager)
+
+    def seed_incidents(self, session_manager: FIXSessionManager) -> None:
+        """Track incidents that already exist when the scenario loads."""
+        for sess in session_manager.get_all_sessions():
+            if sess.status == "down":
+                self.track_event("venue_outage", sess.venue, {"seeded": True, "error": sess.error})
+            if sess.has_sequence_gap or sess.has_outbound_seq_mismatch:
+                self.track_event("seq_gap", sess.venue, {"seeded": True})
 
     def track_event(
         self,
         event_type: str,
         venue: str = "",
         details: Optional[dict] = None,
-    ) -> None:
-        self.events.append(TrackedEvent(
+    ) -> Optional[TrackedEvent]:
+        """Record an event. Returns None if the same incident is already open."""
+        venue = (venue or "").upper()
+        scored = event_type in VERIFIABLE_EVENT_TYPES
+        if scored:
+            for ev in self.events:
+                if ev.scored and ev.recovery_time is None and ev.event_type == event_type and ev.venue == venue:
+                    return None
+        ev = TrackedEvent(
             timestamp=datetime.now(timezone.utc).isoformat(),
             event_type=event_type,
             venue=venue,
             details=details or {},
-        ))
+            scored=scored,
+        )
+        self.events.append(ev)
+        return ev
 
-    def resolve_event(self, event_type: str, venue: str = "") -> bool:
-        """Mark the most recent unresolved event of this type/venue as resolved."""
-        for ev in reversed(self.events):
-            if ev.event_type == event_type and ev.venue == venue and ev.recovery_time is None:
-                elapsed = time.time() - self.start_time if self.start_time else 0
-                ev.recovery_time = elapsed
-                return True
+    @staticmethod
+    def _is_resolved(ev: TrackedEvent, session_manager: FIXSessionManager) -> bool:
+        sess = session_manager.get_session(ev.venue)
+        if sess is None:
+            return False
+        if ev.event_type == "venue_outage":
+            return sess.status == "active"
+        if ev.event_type == "seq_gap":
+            return (
+                sess.status == "active"
+                and not sess.has_sequence_gap
+                and not sess.has_outbound_seq_mismatch
+            )
         return False
+
+    def refresh_resolutions(self, session_manager: FIXSessionManager) -> int:
+        """Mark open incidents recovered if live state shows them fixed.
+
+        Recovery time is measured from when the incident started, not from
+        scenario start. Returns how many incidents were newly resolved.
+        """
+        now = time.time()
+        resolved = 0
+        for ev in self.events:
+            if ev.scored and ev.recovery_time is None and self._is_resolved(ev, session_manager):
+                ev.recovery_time = max(0.0, now - ev.started_at)
+                resolved += 1
+        return resolved
 
     def record_action(
         self,
@@ -213,8 +298,9 @@ class ScoringEngine:
             error_code=error_code,
         ))
 
-    def mark_sla_breach(self) -> None:
-        self.sla_breaches += 1
+    def mark_sla_breach(self, order_id: str) -> None:
+        """Count each order's SLA breach once, however often it is checked."""
+        self.breached_order_ids.add(order_id)
 
     def mark_compliance_violation(self) -> None:
         self.compliance_violations += 1
@@ -228,35 +314,48 @@ class ScoringEngine:
         duration = time.time() - self.start_time if self.start_time else 0
         orders = list(oms.orders.values())
 
-        # === KPI 1: Time-to-recovery ===
+        self.refresh_resolutions(session_manager)
+
+        # === KPI 1: Time-to-recovery (verifiable incidents only) ===
+        scored_events = [ev for ev in self.events if ev.scored]
         recovery_times = [
-            ev.duration_seconds for ev in self.events
+            ev.duration_seconds for ev in scored_events
             if ev.duration_seconds is not None
         ]
         avg_recovery = sum(recovery_times) / len(recovery_times) if recovery_times else 0.0
-
-        unrecovered = [ev for ev in self.events if ev.recovery_time is None]
-        # Score: 1.0 = all recovered quickly, 0.0 = nothing recovered
-        if not self.events:
-            recovery_score = 1.0
-        elif not unrecovered:
-            # All recovered — score inversely proportional to avg recovery time
-            # Max score at < 30s, degrading to 0 at > 5 min
-            recovery_score = max(0.0, 1.0 - (avg_recovery / 300.0))
+        unrecovered = [ev for ev in scored_events if ev.recovery_time is None]
+        recovery_measured = bool(scored_events)
+        if not recovery_measured:
+            recovery_score = 0.0
         else:
-            # Unrecovered events penalize heavily
-            recovery_score = max(0.0, 0.3 - (len(unrecovered) * 0.1))
+            # Each incident: 1.0 if recovered in < 30s, linearly down to 0 at 5 min;
+            # 0 if unresolved. Average across incidents.
+            per_event = [
+                0.0 if ev.recovery_time is None
+                else max(0.0, min(1.0, 1.0 - (ev.recovery_time - 30.0) / 270.0))
+                for ev in scored_events
+            ]
+            recovery_score = sum(per_event) / len(per_event)
 
-        # === KPI 2: SLA breaches ===
+        # === KPI 2: SLA compliance (distinct institutional orders) ===
+        # An institutional order counts as "met" only if it has not breached
+        # its SLA AND is no longer blocked. A blocked order has not met its
+        # SLA yet, so leaving it alone cannot earn credit.
         institutional = [o for o in orders if o.is_institutional]
         sla_total = len(institutional)
-        breach_score = 1.0
-        if sla_total > 0:
-            breach_ratio = self.sla_breaches / sla_total
-            breach_score = max(0.0, 1.0 - (breach_ratio * 2))  # 0 breaches=1.0, 50%+=0.0
+        sla_measured = sla_total > 0
+        breached = [o for o in institutional if o.order_id in self.breached_order_ids]
+        blocked = [
+            o for o in institutional
+            if o.order_id not in self.breached_order_ids and _is_blocked(o)
+        ]
+        sla_met = sla_total - len(breached) - len(blocked)
+        breach_score = (sla_met / sla_total) if sla_measured else 0.0
 
         # === KPI 3: Compliance violations ===
-        compliance_score = max(0.0, 1.0 - (self.compliance_violations * 0.5))
+        # No compliance detector exists yet, so nothing is measured.
+        compliance_measured = False
+        compliance_score = 0.0
 
         # === KPI 4: Notional preserved ===
         filled = [o for o in orders if o.status == "filled"]
@@ -267,21 +366,26 @@ class ScoringEngine:
         lost_rejected = sum(o.notional_value for o in rejected)
         lost_cancelled = sum(o.notional_value for o in cancelled)
         total_notional = preserved + lost_rejected + lost_cancelled
+        notional_measured = total_notional > 0
+        notional_score = (preserved / total_notional) if notional_measured else 0.0
 
-        notional_score = (preserved / total_notional) if total_notional > 0 else 1.0
-
-        # === Weighted total ===
+        # === Weighted total over measured KPIs only ===
         weights = {
             "recovery": 0.20,
             "sla": 0.30,
             "compliance": 0.30,
             "notional": 0.20,
         }
+        parts = [
+            (recovery_score, weights["recovery"], recovery_measured),
+            (breach_score, weights["sla"], sla_measured),
+            (compliance_score, weights["compliance"], compliance_measured),
+            (notional_score, weights["notional"], notional_measured),
+        ]
+        measured_weight = sum(w for _, w, m in parts if m)
         total_score = (
-            recovery_score * weights["recovery"]
-            + breach_score * weights["sla"]
-            + compliance_score * weights["compliance"]
-            + notional_score * weights["notional"]
+            sum(sc * w for sc, w, m in parts if m) / measured_weight
+            if measured_weight > 0 else 0.0
         )
 
         report = ScenarioScoreReport(
@@ -306,7 +410,12 @@ class ScoringEngine:
                 score=recovery_score,
                 raw_value=f"{avg_recovery:.1f}s avg",
                 max_value="< 30s",
-                details=f"Recovered {len(recovery_times)}/{len(self.events)} events, {len(unrecovered)} unresolved",
+                details=(
+                    f"Recovered {len(recovery_times)}/{len(scored_events)} incidents, "
+                    f"{len(unrecovered)} unresolved"
+                    if recovery_measured else "No verifiable incidents occurred"
+                ),
+                measured=recovery_measured,
             ),
             KPIScore(
                 name="SLA Compliance",
@@ -314,7 +423,11 @@ class ScoringEngine:
                 score=breach_score,
                 raw_value=f"{self.sla_breaches}/{sla_total}",
                 max_value="0 breaches",
-                details=f"{self.sla_breaches} SLA breaches out of {sla_total} institutional orders",
+                details=(
+                    f"{sla_met}/{sla_total} institutional orders flowing within SLA; "
+                    f"{len(breached)} breached, {len(blocked)} still blocked"
+                ),
+                measured=sla_measured,
             ),
             KPIScore(
                 name="Regulatory Compliance",
@@ -322,7 +435,8 @@ class ScoringEngine:
                 score=compliance_score,
                 raw_value=str(self.compliance_violations),
                 max_value="0 violations",
-                details=f"{self.compliance_violations} compliance violations detected",
+                details="No compliance detector is implemented yet",
+                measured=compliance_measured,
             ),
             KPIScore(
                 name="Notional Preserved",
@@ -330,7 +444,11 @@ class ScoringEngine:
                 score=notional_score,
                 raw_value=f"${preserved:,.0f}",
                 max_value=f"${total_notional:,.0f} total",
-                details=f"Fill rate: {notional_score:.0%} (${lost_rejected:,.0f} rejected, ${lost_cancelled:,.0f} cancelled)",
+                details=(
+                    f"Fill rate: {notional_score:.0%} (${lost_rejected:,.0f} rejected, ${lost_cancelled:,.0f} cancelled)"
+                    if notional_measured else "No orders filled, rejected or cancelled yet"
+                ),
+                measured=notional_measured,
             ),
         ]
 
