@@ -139,7 +139,7 @@ Session is DOWN or DEGRADED:
   → tail_logs(venue=X) / grep_logs(pattern=...) to see the last messages on the wire
   → If liveness unclear: session_heartbeat(venue=X) to issue TestRequest (35=1)
   → If seq gap: fix_session_issue(venue=X, action=resend_request) with BeginSeqNo/EndSeqNo
-  → If gap is unrecoverable: reset_sequence(venue=X, new_seq_no=N) — IRREVERSIBLE, approval gate
+  → If gap is unrecoverable: reset_sequence(venue=X, new_seq=N) — IRREVERSIBLE, approval gate
   → If disconnected: fix_session_issue(action=reconnect) → Logon (35=A)
   → query_orders(venue=X) to enumerate blocked orders and total notional
   → After recovery: release_stuck_orders(venue=X) to bulk-release post-reconnect

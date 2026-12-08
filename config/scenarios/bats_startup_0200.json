@@ -10,15 +10,16 @@
       "target_comp_id": "BZX_GW",
       "fix_version": "FIX.4.2",
       "status": "down",
-      "last_sent_seq": 2451,
+      "last_sent_seq": 1,
       "last_recv_seq": 2449,
       "expected_recv_seq": 2450,
       "last_heartbeat": "2026-03-27T22:45:10",
       "latency_ms": 0,
       "host": "bats-gateway.prod.internal",
       "port": 4003,
-      "error": "SequenceReset (35=4) rejected: NewSeqNo=1 invalid \u2014 counterparty BZX_GW expects MsgSeqNum 2450; correct NewSeqNo to 2450 and resend",
-      "connected_since": null
+      "error": "Logon rejected: MsgSeqNum too low, expecting 2450 but received 2 \u2014 SequenceReset NewSeqNo=1 was invalid; counterparty BZX_GW expects MsgSeqNum 2450",
+      "connected_since": null,
+      "peer_expected_seq": 2450
     },
     {
       "venue": "NYSE",
@@ -410,28 +411,39 @@
       },
       {
         "step": 2,
-        "title": "Attempt BATS Reconnection",
-        "narrative": "Try reconnecting BATS. The sequence number mismatch may be resolved with a proper reset.",
+        "title": "Read the Logon Reject",
+        "narrative": "The reject text says BZX_GW expects MsgSeqNum 2450 but we are sending from 1. A SequenceReset cannot move a counterparty backwards, and a plain reconnect will be rejected again until our number matches theirs.",
+        "tool": "dump_session_state",
+        "tool_args": {
+          "venue": "BATS"
+        },
+        "expected": "BATS down; counterparty expects 2450, our next MsgSeqNum is 2"
+      },
+      {
+        "step": 3,
+        "title": "Reset BATS Sequence to 2450",
+        "narrative": "Send SequenceReset (35=4) with NewSeqNo=2450, the number the venue asked for, so our next message matches what BZX_GW expects.",
+        "tool": "fix_session_issue",
+        "tool_args": {
+          "venue": "BATS",
+          "action": "reset_sequence",
+          "new_seq": 2450
+        },
+        "expected": "SequenceReset NewSeqNo=2450 sent; no outbound mismatch remains"
+      },
+      {
+        "step": 4,
+        "title": "Reconnect BATS",
+        "narrative": "Log on again. Sequence numbers are preserved (no ResetSeqNumFlag), so the Logon goes out with MsgSeqNum 2450 and is accepted.",
         "tool": "fix_session_issue",
         "tool_args": {
           "venue": "BATS",
           "action": "reconnect"
         },
-        "expected": "BATS reconnects or requires sequence reset"
+        "expected": "BATS active; blocked orders released"
       },
       {
-        "step": 3,
-        "title": "Reset BATS Sequence if Needed",
-        "narrative": "If reconnect fails due to sequence mismatch, reset_sequence to acknowledge NewSeqNo=1.",
-        "tool": "fix_session_issue",
-        "tool_args": {
-          "venue": "BATS",
-          "action": "reset_sequence"
-        },
-        "expected": "BATS sequence reset to 1, Logon should succeed"
-      },
-      {
-        "step": 4,
+        "step": 5,
         "title": "Load Missing ETF Symbols",
         "narrative": "Load BITO and GBTC into the extended-hours reference store.",
         "tool": "load_ticker",
@@ -444,7 +456,7 @@
         "expected": "BITO loaded"
       },
       {
-        "step": 5,
+        "step": 6,
         "title": "Verify Orders Released",
         "narrative": "Check that the 8 blocked orders are now flowing after BATS reconnection and symbol loading.",
         "tool": "query_orders",
@@ -455,18 +467,18 @@
   },
   "hints": {
     "key_problems": [
-      "BATS SequenceReset mismatch \u2014 expected 2450, received 1 from yesterday's maintenance reset",
+      "BATS outbound sequence mismatch \u2014 counterparty expects MsgSeqNum 2450, we restarted at 1 after yesterday's maintenance reset",
       "8 GTC orders blocked including 2 institutional with active SLA timers",
       "BITO and GBTC symbols not loaded in extended-hours ticker table"
     ],
     "flag_meanings": {
-      "venue_down": "BATS session is down due to sequence disagreement. Needs reconnection or sequence reset.",
+      "venue_down": "BATS session is down because the venue rejected our Logon: our MsgSeqNum is lower than it expects.",
       "symbol_not_loaded": "Symbol is not in the reference store. Use load_ticker to add it."
     },
-    "diagnosis_path": "Check sessions first. BATS reconnection is the primary fix. If the sequence mismatch persists, a reset_sequence is needed. Then load the missing ETF symbols.",
+    "diagnosis_path": "Check sessions first and read the BATS reject text. Send reset_sequence with new_seq=2450 (the number the venue expects), then reconnect. Then load the missing ETF symbols.",
     "common_mistakes": [
-      "Trying to reconnect without addressing the sequence reset \u2014 the exchange may reject the logon.",
-      "Resetting sequence without verifying it is the correct action \u2014 check that the exchange truly reset to 1 first.",
+      "Reconnecting before fixing the sequence \u2014 the venue rejects any Logon whose MsgSeqNum is below 2450.",
+      "Resetting to 1 \u2014 a SequenceReset can never move the counterparty backwards; use the number from the reject text.",
       "Not loading both BITO and GBTC symbols before checking order release."
     ]
   },

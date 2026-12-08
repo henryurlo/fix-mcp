@@ -292,6 +292,7 @@ class ScenarioEngine:
                 error=s.get("error"),
                 connected_since=s.get("connected_since"),
                 ack_delay_ms=int(s.get("ack_delay_ms", 0)),
+                peer_expected_seq=s.get("peer_expected_seq"),
             )
             session_mgr.add_session(session)
 

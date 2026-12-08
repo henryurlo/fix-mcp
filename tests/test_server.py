@@ -37,7 +37,8 @@ def test_fix_session_issue_releases_stuck_orders() -> None:
 
     assert "FIX SESSION FIX" in result[0].text
     assert session.status == "active"
-    assert session.last_recv_seq == session.expected_recv_seq
+    assert session.last_recv_seq == session.expected_recv_seq - 1
+    assert not session.has_sequence_gap
     assert released
 
 

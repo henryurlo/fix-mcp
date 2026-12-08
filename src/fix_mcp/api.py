@@ -182,7 +182,8 @@ def _session_summary() -> list[dict]:
             "last_sent_seq": s.last_sent_seq,
             "last_recv_seq": s.last_recv_seq,
             "expected_recv_seq": s.expected_recv_seq,
-            "seq_gap": s.expected_recv_seq > s.last_recv_seq + 1,
+            "seq_gap": s.has_sequence_gap,
+            "peer_expected_seq": s.peer_expected_seq,
             "error": s.error,
         }
         for s in server.session_manager.get_all_sessions()
@@ -268,7 +269,8 @@ def _detail_payload() -> dict:
                 "last_sent_seq": s.last_sent_seq,
                 "last_recv_seq": s.last_recv_seq,
                 "expected_recv_seq": s.expected_recv_seq,
-                "seq_gap": s.expected_recv_seq > s.last_recv_seq + 1,
+                "seq_gap": s.has_sequence_gap,
+                "peer_expected_seq": s.peer_expected_seq,
                 "error": s.error,
             }
             for s in sessions
@@ -626,8 +628,9 @@ async def api_tool_post(request: Request):
     try:
         result = await server.call_tool(tool, arguments)
         result_text = result[0].text
-        # _publish_event is called via _on_tool_call listener in server.call_tool
-        return JSONResponse({"output": result_text, "ok": True})
+        # _publish_event is called via _on_tool_call listener in server.call_tool.
+        # HTTP 200 means the request was handled; "ok" says whether the tool succeeded.
+        return JSONResponse({"output": result_text, "ok": not server.is_error_result(result)})
     except Exception as exc:
         # Fallback publish for catastrophic errors that bypass the listener
         _publish_event(tool, arguments, str(exc), False, "dashboard")
