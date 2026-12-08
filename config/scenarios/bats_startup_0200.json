@@ -12,7 +12,7 @@
       "status": "down",
       "last_sent_seq": 1,
       "last_recv_seq": 2449,
-      "expected_recv_seq": 2449,
+      "expected_recv_seq": 2450,
       "last_heartbeat": "2026-03-27T22:45:10",
       "latency_ms": 0,
       "host": "bats-gateway.prod.internal",

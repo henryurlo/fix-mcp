@@ -36,9 +36,11 @@ class FIXSession:
           e.g. "expected MsgSeqNum 2450"). ``None`` means no known disagreement.
     * Inbound (counterparty -> us)
         - ``last_recv_seq``: highest MsgSeqNum we have processed from them.
-        - ``expected_recv_seq``: highest MsgSeqNum they say they have sent.
-          When the two differ we are missing messages (a gap) and must send a
-          ResendRequest (35=2).
+        - ``expected_recv_seq``: the next MsgSeqNum we should be receiving,
+          i.e. the counterparty's last sent number + 1. Healthy means
+          ``expected_recv_seq == last_recv_seq + 1``. If it is higher, messages
+          ``last_recv_seq + 1 .. expected_recv_seq - 1`` are missing (a gap)
+          and we must send a ResendRequest (35=2) for them.
     """
 
     venue: str
@@ -85,11 +87,12 @@ class FIXSession:
 
     @property
     def has_sequence_gap(self) -> bool:
-        return self.last_recv_seq != self.expected_recv_seq
+        return self.sequence_gap_size > 0
 
     @property
     def sequence_gap_size(self) -> int:
-        return abs(self.last_recv_seq - self.expected_recv_seq)
+        """Number of inbound messages missing between what we processed and what was sent."""
+        return max(0, self.expected_recv_seq - 1 - self.last_recv_seq)
 
     @property
     def heartbeat_age_seconds(self) -> Optional[float]:
@@ -171,11 +174,12 @@ class FIXSessionManager:
     # ------------------------------------------------------------------
 
     def apply_resend_request(self, venue: str) -> None:
-        """Simulate gap recovery: align last_recv_seq to expected_recv_seq,
-        mark session active, clear error, and refresh connected_since."""
+        """Simulate gap recovery: the missing messages are resent and processed,
+        so last_recv_seq catches up to expected_recv_seq - 1. Marks the session
+        active, clears the error, and refreshes connected_since."""
         session = self.sessions.get(venue)
         if session is not None:
-            session.last_recv_seq = session.expected_recv_seq
+            session.last_recv_seq = max(session.last_recv_seq, session.expected_recv_seq - 1)
             session.status = "active"
             session.error = None
             session.connected_since = datetime.now(timezone.utc).isoformat()
@@ -237,8 +241,7 @@ class FIXSessionManager:
             return False, reason
         # Too high (or equal) is fine: counterparty gap-fills from us.
         session.peer_expected_seq = None
-        session.last_recv_seq = max(session.last_recv_seq, session.expected_recv_seq)
-        session.expected_recv_seq = session.last_recv_seq
+        session.last_recv_seq = max(session.last_recv_seq, session.expected_recv_seq - 1)
         session.status = "active"
         session.error = None
         session.connected_since = datetime.now(timezone.utc).isoformat()

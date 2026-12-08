@@ -68,3 +68,18 @@ def test_standalone_reset_sequence_tool_uses_same_rule() -> None:
     out = _call(server, "reset_sequence", {"venue": "BATS"})
     assert "2450" in out
     assert server.session_manager.get_session("BATS").next_outbound_seq == 2450
+
+
+def test_healthy_sessions_show_no_false_gap() -> None:
+    server = _load_server()
+    server.reset_runtime("eod_moc_1530")  # all four sessions healthy
+    out = _call(server, "check_fix_sessions", {})
+    assert "SEQUENCE GAP" not in out
+
+
+def test_resend_request_asks_for_the_missing_range() -> None:
+    server = _load_server()
+    server.reset_runtime("morning_triage")  # ARCA: processed 4580, next expected 4582
+    out = _call(server, "fix_session_issue", {"venue": "ARCA", "action": "resend_request"})
+    assert "7=4581" in out and "16=4581" in out  # BeginSeqNo / EndSeqNo
+    assert not server.session_manager.get_session("ARCA").has_sequence_gap

@@ -1060,8 +1060,8 @@ async def _tool_check_fix_sessions(args: dict) -> list[TextContent]:
             if s.has_sequence_gap:
                 gap = s.sequence_gap_size
                 lines.append(
-                    f"   [!] SEQUENCE GAP: expected {s.expected_recv_seq}, "
-                    f"got {s.last_recv_seq} — gap of {gap} message(s). "
+                    f"   [!] SEQUENCE GAP: next expected {s.expected_recv_seq}, "
+                    f"last processed {s.last_recv_seq} — {gap} message(s) missing. "
                     "Use fix_session_issue(action='resend_request') to recover."
                 )
             if s.has_outbound_seq_mismatch:
@@ -1489,15 +1489,19 @@ async def _tool_fix_session_issue(args: dict) -> list[TextContent]:
         released = []
 
         if action == "resend_request":
+            # Ask for the missing range: the first number we have not processed
+            # up to the last number the counterparty has sent.
+            begin_seq = session.last_recv_seq + 1
+            end_seq = max(begin_seq, session.expected_recv_seq - 1)
             fix_msg = _session_msg_builder(session).build_resend_request(
-                begin_seq=session.expected_recv_seq,
-                end_seq=session.last_recv_seq,
+                begin_seq=begin_seq,
+                end_seq=end_seq,
             )
             session_manager.apply_resend_request(venue)
             released = _release_venue_stuck_orders(venue)
             action_desc = (
-                f"ResendRequest sent for seq {session.expected_recv_seq}"
-                f"..{session.last_recv_seq}. Session re-aligned and marked active."
+                f"ResendRequest (35=2) sent for seq {begin_seq}..{end_seq}. "
+                f"Session re-aligned and marked active."
             )
 
         elif action == "reset_sequence":

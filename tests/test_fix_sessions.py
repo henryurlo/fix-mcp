@@ -16,8 +16,9 @@ def test_session_gap_and_heartbeat_age() -> None:
         last_heartbeat=heartbeat,
     )
 
+    # Last processed 10, next expected 12: message 11 is missing.
     assert session.has_sequence_gap is True
-    assert session.sequence_gap_size == 2
+    assert session.sequence_gap_size == 1
     assert session.heartbeat_age_seconds is not None
     assert session.heartbeat_age_seconds >= 4
 
@@ -40,8 +41,9 @@ def test_manager_recovery_operations_reset_state() -> None:
     manager.apply_resend_request("ARCA")
     resent = manager.get_session("ARCA")
     assert resent.status == "active"
-    assert resent.last_recv_seq == 47
+    assert resent.last_recv_seq == 46  # 46 resent and processed; 47 is next
     assert resent.expected_recv_seq == 47
+    assert not resent.has_sequence_gap
     assert resent.error is None
 
     # Our SequenceReset changes what the counterparty expects from us (outbound);
@@ -50,7 +52,7 @@ def test_manager_recovery_operations_reset_state() -> None:
     reset = manager.get_session("ARCA")
     assert reset.last_sent_seq == 99
     assert reset.next_outbound_seq == 100
-    assert reset.last_recv_seq == 47
+    assert reset.last_recv_seq == 46
     assert reset.expected_recv_seq == 47
 
     # A normal reconnect keeps sequence numbers; it never drops back to 1.
@@ -59,7 +61,7 @@ def test_manager_recovery_operations_reset_state() -> None:
     assert accepted
     assert reconnected.status == "active"
     assert reconnected.next_outbound_seq == 100
-    assert reconnected.last_recv_seq == 47
+    assert reconnected.last_recv_seq == 46
     assert reconnected.expected_recv_seq == 47
 
 
@@ -99,7 +101,7 @@ def _peer_mismatch_manager() -> FIXSessionManager:
             status="down",
             last_sent_seq=1,
             last_recv_seq=2449,
-            expected_recv_seq=2449,
+            expected_recv_seq=2450,
             peer_expected_seq=2450,
         )
     )
@@ -135,3 +137,11 @@ def test_reset_to_peer_expected_then_reconnect_succeeds() -> None:
     assert accepted
     assert session.status == "active"
     assert session.next_outbound_seq == 2450
+
+
+def test_healthy_session_is_not_a_gap() -> None:
+    # Standard FIX: after processing 100, the next expected is 101. No gap.
+    session = FIXSession(venue="NYSE", session_id="N", sender_comp_id="F",
+                         target_comp_id="NYSE", last_recv_seq=100, expected_recv_seq=101)
+    assert not session.has_sequence_gap
+    assert session.sequence_gap_size == 0
