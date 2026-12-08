@@ -22,7 +22,7 @@ This is a working demo, not production software. What is and is not true today:
 | Install | `pip install -e ".[dev]"` works. `mcp` is pinned to `<2` because mcp 2.x removed the `Server.list_resources` decorator this server uses. |
 | Tests | 185 Python tests pass; CI runs them plus the Next.js build on every PR. |
 | FIX sessions | Simulated in memory. `fix/connector.py` is an async TCP initiator that has **not** been run against a real venue. |
-| Approvals | Console: a workflow convention, not yet enforced. Triage agent (`fix_mcp.triage`): enforced. Actions only run with an HMAC-signed, single-use grant that only a human approval can mint. |
+| Approvals | Enforced in the MCP server. Risky tools (orders, sessions, venues, reference data) are blocked unless the call carries a human-approved token: HMAC-signed, bound to the exact arguments, single use, expires in 5 minutes. Every attempt is written to a hash-chained append-only audit log. The local console acts directly by default (audited); `FIX_MCP_APPROVAL_SCOPE=all` gates it too. See [`docs/approvals.md`](docs/approvals.md). |
 | PostgreSQL | Started by Docker Compose but not used by the Python code. Redis is optional (trace storage). |
 | Copilot | The console calls a model through OpenRouter. |
 | Support triage agent | New: `fix_mcp.triage` reads a client chat, looks the order up, diagnoses from FIX evidence, drafts reply + ticket, proposes approval-gated fixes. Claude tool-calling agent plus an offline rule baseline; eval over 10 scenarios. The rule baseline scores 10/10; the Claude agent's score has not been measured yet (needs an API key). See [`docs/triage-agent.md`](docs/triage-agent.md). |
@@ -191,6 +191,7 @@ The professional work is the integration layer: wire the same MCP interface and 
 
 ## Documentation
 
+- [Human approval for risky actions: how the server enforces it](docs/approvals.md)
 - [Support triage agent: design, tools, eval, model choice](docs/triage-agent.md)
 - [System prompt, model, and guardrails](docs/system-prompt.md)
 - [Scenario catalog](docs/scenarios.md)

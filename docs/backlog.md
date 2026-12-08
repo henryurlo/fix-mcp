@@ -58,7 +58,11 @@ Next steps for it:
 3. **Honest tool results and scoring.** Errors return `ok: false`; unknown event types in
    `inject_event` are rejected, not silently accepted; scoring only gives credit for
    actions that actually fixed something.
-4. **Server-enforced approval.** Risky tools require an approval token the server checks.
+4. **Server-enforced approval.** Done. Every tool declares a risk class; risky ones are
+   blocked unless they carry a human-signed, single-use, expiring token for the exact
+   arguments; every attempt goes to a hash-chained audit log. See [`approvals.md`](approvals.md).
+   Follow-ups: an approve button in the console behind a login, and one shared gate
+   for the server and the triage agent.
 5. **One end-to-end scenario on the real TCP path** (session drop -> detect -> diagnose ->
    approve -> recover over a real FIX TCP connection).
 6. **Health monitor** that emits typed incidents for types 1 to 7 above.
