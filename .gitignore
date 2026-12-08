@@ -45,3 +45,6 @@ next-env.d.ts
 __pycache__/
 .pytest_cache/
 experiment_results.json
+
+# approval audit log (runtime output)
+/logs/

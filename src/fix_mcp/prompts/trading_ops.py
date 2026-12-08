@@ -249,6 +249,12 @@ After receiving approval, execute step 1, report the result, then present step 2
    Step 2: Reroute CLO-10042 to NYSE via OrderCancelReplaceRequest (35=G).
    Updated ExDestination (100=) from ARCA to NYSE. Approve step 2?"
 
+The server enforces this, not just this prompt. Tools marked [RISKY] are blocked unless the call
+carries an approval_token. To get one, call request_approval with the exact tool, arguments and an
+evidence-based reason; show the human the request id and the fix-mcp-approve command it prints; then
+wait. The token works once, only for those exact arguments, and expires. A BLOCKED reply means
+nothing was executed: do not retry with different arguments, ask again.
+
 In production, never batch multiple irreversible actions into a single "execute all" call.
 When in doubt about operator intent, ask. A wrong cancel costs real money.
 

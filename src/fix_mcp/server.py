@@ -33,6 +33,9 @@ from fix_mcp.engine.scoring import ScoringEngine
 from fix_mcp.engine.time_control import TimeController, check_auto_triggers
 from fix_mcp.engine.trace import TraceBuffer, TraceEntry
 from fix_mcp.engine.manual_runbook import MANUAL_RUNBOOK
+from fix_mcp.approvals import (
+    TOOL_RISK, TOKEN_ARG, Decision, gate_from_env, human_approval_required_for, is_risky, risk_of,
+)
 
 # ---------------------------------------------------------------------------
 # Attempt to import the trading ops prompt; fall back to a stub if the module
@@ -133,6 +136,9 @@ _scoring_engine = ScoringEngine()
 _scoring_engine.start(SCENARIO, session_manager)
 _time_controller = TimeController()
 _trace_buffer = TraceBuffer()
+# Human approval for risky tools (see fix_mcp/approvals.py). Survives scenario
+# reloads so the audit trail is continuous.
+_approval_gate = gate_from_env()
 
 
 def _ensure_tcp() -> Any:
@@ -438,6 +444,22 @@ async def get_prompt(name: str, arguments: dict[str, str] | None = None) -> type
 
 @app.list_tools()
 async def list_tools() -> list[Tool]:
+    """Every tool, with risky ones marked and given an approval_token argument."""
+    tools = _base_tools()
+    for t in tools:
+        if is_risky(t.name):
+            t.description = "[RISKY: needs human approval, see request_approval] " + t.description
+            schema = dict(t.inputSchema)
+            schema["properties"] = {
+                **schema.get("properties", {}),
+                TOKEN_ARG: {"type": "string",
+                            "description": "Signed token from a human-approved request_approval."},
+            }
+            t.inputSchema = schema
+    return tools
+
+
+def _base_tools() -> list[Tool]:
     return [
         Tool(
             name="query_orders",
@@ -879,6 +901,26 @@ async def list_tools() -> list[Tool]:
                 "properties": {"tool": {"type": "string"}},
             },
         ),
+        Tool(
+            name="request_approval",
+            description=("Ask a human to approve ONE risky tool call with these exact arguments. "
+                         "Runs nothing. Returns a request id and a code the human uses to approve; "
+                         "the human gives back a single-use token that expires. Pass it as "
+                         "approval_token when calling the risky tool with the same arguments."),
+            inputSchema={
+                "type": "object", "required": ["tool", "arguments", "reason"],
+                "properties": {
+                    "tool": {"type": "string"},
+                    "arguments": {"type": "object"},
+                    "reason": {"type": "string", "description": "Evidence-based reason for the action."},
+                },
+            },
+        ),
+        Tool(
+            name="get_approval_audit",
+            description="Read the append-only approval audit log (who, what, decision, result) and check its hash chain.",
+            inputSchema={"type": "object", "properties": {"limit": {"type": "integer"}}},
+        ),
     ]
 
 
@@ -889,7 +931,30 @@ async def list_tools() -> list[Tool]:
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     """Run a tool. Used by the REST API and tests; MCP goes through _mcp_call_tool."""
     start_time = time.time()
-    result = await _dispatch_tool(name, arguments)
+    arguments = arguments or {}
+    source = _call_source.get()
+
+    # Approval gate: a risky tool runs only with a valid, unused, unexpired
+    # token for these exact arguments (or, by default, from the human console).
+    decision: Decision | None = None
+    if is_risky(name):
+        if human_approval_required_for(source):
+            decision = _approval_gate.check(name, arguments, source)
+        else:
+            decision = Decision(True, "operator_direct")
+    if decision is not None and not decision.allowed:
+        result = _tc(
+            f"ERROR: BLOCKED — '{name}' is a risky action ({decision.message}). Nothing was executed. "
+            f"Call request_approval with the exact tool, arguments and your reason, then wait "
+            f"for a human to approve it."
+        )
+    else:
+        tool_args = {k: v for k, v in arguments.items() if k != TOKEN_ARG}
+        result = await _dispatch_tool(name, tool_args)
+        if decision is not None:
+            _approval_gate.record_result(decision, name, arguments, source,
+                                         not is_error_result(result),
+                                         result[0].text if result else "")
     latency_ms = (time.time() - start_time) * 1000
     ok = not is_error_result(result)
 
@@ -991,6 +1056,10 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
             return await _tool_get_trace_stats(arguments)
         if name == "get_manual_runbook":
             return await _tool_get_manual_runbook(arguments)
+        if name == "request_approval":
+            return await _tool_request_approval(arguments)
+        if name == "get_approval_audit":
+            return await _tool_get_approval_audit(arguments)
         if name == "cancel_order":
             # Alias: cancel_order → cancel_replace with action="cancel"
             args = {**arguments, "action": arguments.get("action", "cancel")}
@@ -2959,6 +3028,43 @@ async def _tool_get_manual_runbook(args: dict) -> list[TextContent]:
         return _tc("\n".join(lines))
     except Exception as exc:
         return _tc(f"ERROR getting manual runbook: {exc!r}")
+
+
+async def _tool_request_approval(args: dict) -> list[TextContent]:
+    tool = args.get("tool", "")
+    tool_args = args.get("arguments") or {}
+    reason = (args.get("reason") or "").strip()
+    if not isinstance(tool_args, dict):
+        return _tc("ERROR: 'arguments' must be an object")
+    if not reason:
+        return _tc("ERROR: a reason is required so the human knows why")
+    if not is_risky(tool):
+        return _tc(f"ERROR: '{tool}' is a {risk_of(tool)} tool and does not need approval; call it directly.")
+    req = _approval_gate.request(tool, tool_args, reason, requested_by=_call_source.get())
+    return _tc(
+        f"APPROVAL REQUESTED {req.request_id} — NOTHING HAS BEEN EXECUTED\n"
+        f"  Tool:      {tool}\n"
+        f"  Arguments: {json.dumps(req.arguments, sort_keys=True)}\n"
+        f"  Reason:    {reason}\n"
+        f"  Token TTL: {_approval_gate.ttl_seconds}s after approval, single use\n\n"
+        f"Ask a human operator to approve it in their own terminal:\n"
+        f"  fix-mcp-approve {req.code()} --by \"<their name>\"\n"
+        f"Then call {tool} with the same arguments plus approval_token=<token>."
+    )
+
+
+async def _tool_get_approval_audit(args: dict) -> list[TextContent]:
+    limit = int(args.get("limit", 20))
+    entries = _approval_gate.audit.entries[-limit:]
+    intact = _approval_gate.audit.verify()
+    lines = [f"APPROVAL AUDIT ({len(entries)} of {len(_approval_gate.audit.entries)}) — "
+             f"hash chain {'INTACT' if intact else 'BROKEN'}", "─" * 80]
+    for e in entries:
+        who = e.get("approver") or e.get("actor") or "?"
+        extra = e.get("result") or e.get("reason") or ""
+        lines.append(f"#{e['seq']:<4} {e['ts']}  {e['event']:<9} {e.get('request_id') or '-':<13} "
+                     f"{e['tool']:<24} {e['decision']:<15} by={who}  {extra}")
+    return _tc("\n".join(lines))
 
 
 # ---------------------------------------------------------------------------

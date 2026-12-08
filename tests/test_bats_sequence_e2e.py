@@ -7,6 +7,8 @@ import asyncio
 import importlib
 import sys
 
+from approval_helpers import call_approved
+
 
 def _load_server():
     for name in list(sys.modules):
@@ -16,7 +18,7 @@ def _load_server():
 
 
 def _call(server, tool, args):
-    return asyncio.run(server.call_tool(tool, args))[0].text
+    return asyncio.run(call_approved(server, tool, args))[0].text
 
 
 def _bats_server():

@@ -3,6 +3,8 @@ import importlib
 import sys
 from datetime import datetime, timezone, timedelta
 
+from approval_helpers import call_approved
+
 
 def _load_server():
     for name in list(sys.modules):
@@ -27,7 +29,7 @@ def test_fix_session_issue_releases_stuck_orders() -> None:
     server = _load_server()
 
     result = asyncio.run(
-        server.call_tool("fix_session_issue", {"venue": "ARCA", "action": "resend_request"})
+        call_approved(server, "fix_session_issue", {"venue": "ARCA", "action": "resend_request"})
     )
     session = server.session_manager.get_session("ARCA")
     released = [
@@ -46,8 +48,7 @@ def test_send_cancel_and_validate_order_flow() -> None:
     server = _load_server()
 
     send = asyncio.run(
-        server.call_tool(
-            "send_order",
+        call_approved(server, "send_order",
             {
                 "symbol": "AAPL",
                 "side": "buy",
@@ -62,7 +63,7 @@ def test_send_cancel_and_validate_order_flow() -> None:
     order_id = next(line.split(":", 1)[1].strip() for line in lines if "Order ID:" in line)
 
     cancel = asyncio.run(
-        server.call_tool("cancel_replace", {"order_id": order_id, "action": "cancel"})
+        call_approved(server, "cancel_replace", {"order_id": order_id, "action": "cancel"})
     )
     validate = asyncio.run(server.call_tool("validate_orders", {"order_ids": [order_id]}))
 
@@ -114,8 +115,7 @@ def test_send_algo_order_creates_algo() -> None:
     server = _load_server()
 
     result = asyncio.run(
-        server.call_tool(
-            "send_algo_order",
+        call_approved(server, "send_algo_order",
             {
                 "symbol": "NVDA",
                 "side": "buy",
@@ -158,8 +158,7 @@ def test_cancel_algo_cancels_children() -> None:
         )
     )
     result = asyncio.run(
-        server.call_tool(
-            "cancel_algo",
+        call_approved(server, "cancel_algo",
             {"algo_id": "ALGO-20260328-001", "reason": "test cancel"},
         )
     )
@@ -263,7 +262,7 @@ def test_check_pending_acks_unknown_pending_since_flagged() -> None:
 def test_clear_market_data_delay_clears_and_reports() -> None:
     server = _load_server()
     server.market_data_hub.delay_venue("BATS", 600)
-    result = asyncio.run(server.call_tool("clear_market_data_delay", {"venue": "BATS"}))
+    result = asyncio.run(call_approved(server, "clear_market_data_delay", {"venue": "BATS"}))
     assert result
     txt = result[0].text
     assert "BATS" in txt
@@ -275,7 +274,7 @@ def test_clear_market_data_delay_clears_and_reports() -> None:
 
 def test_clear_market_data_delay_noop_when_no_delay() -> None:
     server = _load_server()
-    result = asyncio.run(server.call_tool("clear_market_data_delay", {"venue": "ARCA"}))
+    result = asyncio.run(call_approved(server, "clear_market_data_delay", {"venue": "ARCA"}))
     assert result
     txt = result[0].text
     assert "ARCA" in txt
@@ -312,7 +311,7 @@ def test_release_stuck_orders_unblocks_when_md_fresh() -> None:
     if book is not None:
         book.last_updated = datetime.now(timezone.utc).isoformat()
 
-    result = asyncio.run(server.call_tool("release_stuck_orders", {"reason_filter": "stale_md"}))
+    result = asyncio.run(call_approved(server, "release_stuck_orders", {"reason_filter": "stale_md"}))
     assert result
     txt = result[0].text
     assert "ORD-2001" in txt
@@ -351,7 +350,7 @@ def test_release_stuck_orders_skips_when_md_stale() -> None:
         # If AAPL not tracked, is_stale returns True (unknown = stale) — no action needed
         pass
 
-    result = asyncio.run(server.call_tool("release_stuck_orders", {"reason_filter": "stale_md"}))
+    result = asyncio.run(call_approved(server, "release_stuck_orders", {"reason_filter": "stale_md"}))
     assert result
     txt = result[0].text
     assert "ORD-2002" in txt
@@ -383,7 +382,7 @@ def test_release_stuck_orders_reason_filter_excludes_nonmatching() -> None:
     )
     server.oms.orders["ORD-3001"] = order
 
-    result = asyncio.run(server.call_tool("release_stuck_orders", {"reason_filter": "stale_md"}))
+    result = asyncio.run(call_approved(server, "release_stuck_orders", {"reason_filter": "stale_md"}))
     assert result
     txt = result[0].text
     assert "ORD-3001" not in txt
@@ -393,7 +392,7 @@ def test_release_stuck_orders_reason_filter_excludes_nonmatching() -> None:
 def test_release_stuck_orders_no_args_still_works() -> None:
     server = _load_server()
 
-    result = asyncio.run(server.call_tool("release_stuck_orders", {}))
+    result = asyncio.run(call_approved(server, "release_stuck_orders", {}))
     assert result
     txt = result[0].text
     assert "RELEASED STUCK ORDERS" in txt
@@ -450,7 +449,7 @@ def test_release_stuck_orders_uses_algo_md_freshness_gate() -> None:
     assert book is not None, "AAPL must be in default symbols"
     book.last_updated = (datetime.now(timezone.utc) - timedelta(milliseconds=700)).isoformat()
 
-    result = asyncio.run(server.call_tool("release_stuck_orders", {"reason_filter": "stale_md"}))
+    result = asyncio.run(call_approved(server, "release_stuck_orders", {"reason_filter": "stale_md"}))
     assert result
     txt = result[0].text
     assert "ORD-ALGO-CHILD-1" in txt
@@ -488,6 +487,6 @@ def test_release_stuck_orders_default_threshold_skips_borderline_stale() -> None
     assert book is not None, "AAPL must be in default symbols"
     book.last_updated = (datetime.now(timezone.utc) - timedelta(milliseconds=700)).isoformat()
 
-    result = asyncio.run(server.call_tool("release_stuck_orders", {"reason_filter": "stale_md"}))
+    result = asyncio.run(call_approved(server, "release_stuck_orders", {"reason_filter": "stale_md"}))
     assert result
     assert server.oms.get_order("ORD-BORDER-1").status == "stuck"
