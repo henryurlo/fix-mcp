@@ -182,7 +182,8 @@ def _session_summary() -> list[dict]:
             "last_sent_seq": s.last_sent_seq,
             "last_recv_seq": s.last_recv_seq,
             "expected_recv_seq": s.expected_recv_seq,
-            "seq_gap": s.expected_recv_seq > s.last_recv_seq + 1,
+            "seq_gap": s.has_sequence_gap,
+            "peer_expected_seq": s.peer_expected_seq,
             "error": s.error,
         }
         for s in server.session_manager.get_all_sessions()
@@ -268,7 +269,8 @@ def _detail_payload() -> dict:
                 "last_sent_seq": s.last_sent_seq,
                 "last_recv_seq": s.last_recv_seq,
                 "expected_recv_seq": s.expected_recv_seq,
-                "seq_gap": s.expected_recv_seq > s.last_recv_seq + 1,
+                "seq_gap": s.has_sequence_gap,
+                "peer_expected_seq": s.peer_expected_seq,
                 "error": s.error,
             }
             for s in sessions

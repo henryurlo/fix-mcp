@@ -30,12 +30,12 @@ call_tool("list_scenarios", {"action": "load", "scenario_name": "morning_triage"
 ### `bats_startup_0200`
 **Time:** 02:05 ET
 **Primary problems:**
-- BATS SequenceReset (35=4) received with NewSeqNo=1 but expected NewSeqNo=2450
-- Exchange reset its sequence to 1 during maintenance window; our engine has not accepted it
-- Risk of duplicate order processing if gap is not acknowledged correctly
+- Our side restarted outbound numbering at 1 after a maintenance reset (SequenceReset NewSeqNo=1)
+- BATS (BZX_GW) still expects MsgSeqNum 2450 from yesterday's close, so it rejects our Logon as "MsgSeqNum too low"
+- Correct fix: SequenceReset (35=4) with NewSeqNo=2450, then Logon. A reset cannot move the venue backwards to 1.
 
-**Sessions:** NYSE logged_out (pre-market), BATS seq_reset_pending, IEX active
-**Key flags:** `seq_gap`, `resend_required`
+**Sessions:** NYSE logged_out (pre-market), BATS down (outbound sequence mismatch), IEX active
+**Key flags:** `venue_down` (8 BATS orders), `symbol_not_loaded` (BITO, GBTC)
 
 ---
 

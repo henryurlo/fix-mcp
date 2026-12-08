@@ -243,6 +243,30 @@ def _session_status_icon(status: str) -> str:
     return {"active": "[OK]", "degraded": "[WARN]", "down": "[DOWN]"}.get(status, f"[{status.upper()}]")
 
 
+def _choose_reset_seq(session, args: dict) -> int:
+    """Pick NewSeqNo for a SequenceReset.
+
+    Priority: operator-supplied ``new_seq`` > the number the counterparty
+    told us it expects > our own next outbound number (a harmless no-op).
+    Never defaults to 1: resetting to 1 is only valid when both sides agree
+    to it at Logon (ResetSeqNumFlag 141=Y), which is a different procedure.
+    """
+    if args.get("new_seq") is not None:
+        return int(args["new_seq"])
+    if session.peer_expected_seq is not None:
+        return session.peer_expected_seq
+    return session.next_outbound_seq
+
+
+def _session_msg_builder(session) -> FIXMessageBuilder:
+    """Message builder for one session: its own CompIDs and its own MsgSeqNum."""
+    return FIXMessageBuilder(
+        sender_comp_id=session.sender_comp_id,
+        target_comp_id=session.target_comp_id,
+        session_manager=session_manager.outbound_counter(session.venue),
+    )
+
+
 def _release_venue_stuck_orders(venue: str) -> list[Order]:
     """Remove 'venue_down' flag and set status back to 'new' for orders stuck at venue."""
     released = []
@@ -507,6 +531,11 @@ async def list_tools() -> list[Tool]:
                 "properties": {
                     "venue": {"type": "string"},
                     "action": {"type": "string", "enum": ["resend_request", "reset_sequence", "reconnect"]},
+                    "new_seq": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "reset_sequence only: NewSeqNo to send. Defaults to the MsgSeqNum the counterparty says it expects.",
+                    },
                 },
             },
         ),
@@ -626,12 +655,20 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="reset_sequence",
-            description="Reset FIX sequence numbers for a venue session.",
+            description=(
+                "Send a SequenceReset (35=4) so the counterparty's expected MsgSeqNum matches ours. "
+                "Uses the number the counterparty asked for unless new_seq is given; never moves backwards."
+            ),
             inputSchema={
                 "type": "object",
                 "required": ["venue"],
                 "properties": {
                     "venue": {"type": "string", "description": "Venue name"},
+                    "new_seq": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "reset_sequence only: NewSeqNo to send. Defaults to the MsgSeqNum the counterparty says it expects.",
+                    },
                 },
             },
         ),
@@ -1026,6 +1063,13 @@ async def _tool_check_fix_sessions(args: dict) -> list[TextContent]:
                     f"   [!] SEQUENCE GAP: expected {s.expected_recv_seq}, "
                     f"got {s.last_recv_seq} — gap of {gap} message(s). "
                     "Use fix_session_issue(action='resend_request') to recover."
+                )
+            if s.has_outbound_seq_mismatch:
+                lines.append(
+                    f"   [!] OUTBOUND SEQ MISMATCH: {s.target_comp_id} expects MsgSeqNum "
+                    f"{s.peer_expected_seq}, our next is {s.next_outbound_seq}. "
+                    f"Use fix_session_issue(action='reset_sequence', new_seq={s.peer_expected_seq})"
+                    " then reconnect."
                 )
             if s.status == "down":
                 lines.append(
@@ -1445,7 +1489,7 @@ async def _tool_fix_session_issue(args: dict) -> list[TextContent]:
         released = []
 
         if action == "resend_request":
-            fix_msg = msg_builder.build_resend_request(
+            fix_msg = _session_msg_builder(session).build_resend_request(
                 begin_seq=session.expected_recv_seq,
                 end_seq=session.last_recv_seq,
             )
@@ -1457,18 +1501,31 @@ async def _tool_fix_session_issue(args: dict) -> list[TextContent]:
             )
 
         elif action == "reset_sequence":
-            new_seq = session.last_recv_seq
-            fix_msg = msg_builder.build_sequence_reset(new_seq=new_seq)
+            new_seq = _choose_reset_seq(session, args)
+            try:
+                session_manager.check_sequence_reset(venue, new_seq=new_seq)
+            except ValueError as exc:
+                return _tc(f"ERROR: SequenceReset not sent — {exc}")
+            fix_msg = _session_msg_builder(session).build_sequence_reset(new_seq=new_seq)
             session_manager.apply_sequence_reset(venue, new_seq=new_seq)
-            action_desc = f"SequenceReset applied. Both recv sequences set to {new_seq}."
+            action_desc = (
+                f"SequenceReset (35=4) NewSeqNo={new_seq} sent. "
+                f"{session.target_comp_id} now expects MsgSeqNum {new_seq} from us. "
+                f"Reconnect next if the session is down."
+            )
 
         elif action == "reconnect":
-            fix_msg = msg_builder.build_logon()
-            session_manager.apply_reconnect(venue)
+            accepted, reason = session_manager.apply_reconnect(venue)
+            if not accepted:
+                return _tc(
+                    f"ERROR: {venue} {reason}. Send reset_sequence with "
+                    f"new_seq={session.peer_expected_seq}, then reconnect."
+                )
+            fix_msg = _session_msg_builder(session).build_logon()
             released = _release_venue_stuck_orders(venue)
             action_desc = (
-                "Logon sent. Session reconnected — recv sequences reset to 1, "
-                "status set to active."
+                "Logon sent and accepted. Sequence numbers preserved "
+                "(no ResetSeqNumFlag); any inbound gap recovered by ResendRequest."
             )
 
         else:
@@ -2114,8 +2171,12 @@ async def _tool_reset_sequence(args: dict) -> list[TextContent]:
         if session is None:
             return _tc(f"ERROR: No FIX session found for venue '{venue}'.")
 
-        new_seq = max(session.last_recv_seq, session.last_sent_seq, session.expected_recv_seq)
-        fix_msg = msg_builder.build_sequence_reset(new_seq=new_seq)
+        new_seq = _choose_reset_seq(session, args)
+        try:
+            session_manager.check_sequence_reset(venue, new_seq=new_seq)
+        except ValueError as exc:
+            return _tc(f"ERROR: SequenceReset not sent — {exc}")
+        fix_msg = _session_msg_builder(session).build_sequence_reset(new_seq=new_seq)
         session_manager.apply_sequence_reset(venue, new_seq=new_seq)
 
         refreshed = session_manager.get_session(venue)
