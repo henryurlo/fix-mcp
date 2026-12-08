@@ -59,7 +59,7 @@ The repo does not use LangChain or LangGraph. Its agent boundary is MCP tools, M
 │  fix/messages.py   — FIXMessageBuilder: builds raw FIX strings  │
 │  fix/protocol.py   — SequenceManager, format_fix_timestamp      │
 │  fix/tags.py       — FIX tag constants                          │
-│  fix/connector.py  — Production async TCP initiator (real vens) │
+│  fix/connector.py  — Async TCP initiator (not venue-tested yet) │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -116,7 +116,7 @@ reset_runtime() swaps all global engine references atomically
 | `engine/algos.py` | AlgoOrder dataclass, AlgoEngine CRUD, schedule/quality math |
 | `fix/messages.py` | Build raw FIX.4.2 tag=value strings with checksum |
 | `fix/protocol.py` | Sequence number manager, timestamp formatting |
-| `fix/connector.py` | Production async TCP FIX initiator (real exchange connection) |
+| `fix/connector.py` | Async TCP FIX initiator; written for real venues but not yet tested against one |
 | `prompts/trading_ops.py` | All role prompt strings and scenario context strings |
 | `api.py` | Standalone REST API at :8000 — `GET /health /api/status /api/sessions /api/orders /api/algos /api/scenarios /api/mcp/schema /api/prompts/trading-ops`, `POST /api/tool /api/reset`; used by the console and api-server Docker service |
 | `src/app` | Next.js Mission Control console and API proxy |

@@ -1,7 +1,7 @@
 # FIX-MCP
 
 [![CI](https://github.com/henryurlo/fix-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/henryurlo/fix-mcp/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-64%20passing-brightgreen)](tests/)
+[![Tests](https://img.shields.io/badge/tests-129%20passing-brightgreen)](tests/)
 [![Version](https://img.shields.io/badge/version-0.1.0-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-trading--ops-purple)](https://modelcontextprotocol.io/)
@@ -13,13 +13,28 @@ FIX-MCP is an open-source professional demo for AI-assisted trading operations. 
 
 The demo runs against a simulated broker-dealer environment. The product thesis is broader: MCP is the right interface for letting LLMs work with real operational systems without giving them magic, unbounded access to the desk.
 
+## Project Status (honest)
+
+This is a working demo, not production software. What is and is not true today:
+
+| Area | Status |
+|---|---|
+| Install | `pip install -e ".[dev]"` works. `mcp` is pinned to `<2` because mcp 2.x removed the `Server.list_resources` decorator this server uses. |
+| Tests | 129 Python tests pass; CI runs them plus the Next.js build on every PR. |
+| FIX sessions | Simulated in memory. `fix/connector.py` is an async TCP initiator that has **not** been run against a real venue. |
+| Approvals | Human approval is a workflow convention in the console; the server does not yet enforce it. |
+| PostgreSQL | Started by Docker Compose but not used by the Python code. Redis is optional (trace storage). |
+| Copilot | The console calls a model through OpenRouter; there is no server-side tool-calling agent yet. |
+
+See [`docs/backlog.md`](docs/backlog.md) for what is being fixed next.
+
 ## What It Includes
 
-- **22 MCP tools** for session repair, order triage, reference-data updates, venue state, algo management, scenario scoring, and trace capture.
+- **38 MCP tools** for session repair, order triage, reference-data updates, venue state, algo management, scenario scoring, and trace capture.
 - **14 real-world desk scenarios** covering 02:05 ET pre-dawn startup through 16:32 ET after-hours dark-pool failures.
 - **Human-led workflow**: investigate, approve workbook, run approved recovery, then stress test only after the baseline path is understood.
 - **Mission Control dashboard** with case brief, workbook, operator rail, trace, FIX wire, terminal, manual runbook, and copilot panel.
-- **Production-shaped stack**: Python MCP server, REST API, Next.js console, PostgreSQL 16, Redis 7, Docker Compose, and async FIX TCP connector scaffolding.
+- **Production-shaped stack**: Python MCP server, REST API, Next.js console, Redis 7 (optional trace store), Docker Compose, and async FIX TCP connector scaffolding.
 
 ## AI Control Model
 
